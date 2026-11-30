@@ -190,6 +190,7 @@ async def create_new_ticket(
 # Get and filter tickets
 # --------------------------------------------------
 
+
 @app.get("/tickets")
 def get_tickets(
     status: str = None,
@@ -199,7 +200,6 @@ def get_tickets(
     date_to: str = None,
     current_customer: dict = Depends(get_current_customer)
 ):
-    # Customers can only retrieve their own tickets
     query = {
         "customer_id": current_customer["user_id"]
     }
@@ -234,14 +234,12 @@ def get_tickets(
         try:
             if date_from:
                 date_filter["$gte"] = datetime.strptime(
-                    date_from,
-                    "%Y-%m-%d"
+                    date_from, "%Y-%m-%d"
                 )
 
             if date_to:
                 date_filter["$lt"] = datetime.strptime(
-                    date_to,
-                    "%Y-%m-%d"
+                    date_to, "%Y-%m-%d"
                 ) + timedelta(days=1)
 
         except ValueError:
@@ -259,47 +257,127 @@ def get_tickets(
         ).sort("created_at", -1)
     )
 
+    for ticket in tickets:
+        ticket_id = ticket["ticket_id"]
+
+        # Count every message in the ticket
+        ticket["message_count"] = database.messages.count_documents({
+            "ticket_id": ticket_id
+        })
+
+        # Count unread replies from staff only
+        ticket["unread_staff_count"] = database.messages.count_documents({
+            "ticket_id": ticket_id,
+            "sender_type": "staff",
+            "is_read": False
+        })
+
+        ticket["has_unread_staff_messages"] = (
+            ticket["unread_staff_count"] > 0
+        )
+
     return {
         "total": len(tickets),
         "tickets": tickets
     }
 
 
+
 # --------------------------------------------------
 # Ticket summary
 # --------------------------------------------------
 
-@app.get("/tickets/summary")
-def get_ticket_summary(
+
+@app.get("/tickets")
+def get_tickets(
+    status: str = None,
+    source: str = None,
+    search: str = None,
+    date_from: str = None,
+    date_to: str = None,
     current_customer: dict = Depends(get_current_customer)
 ):
-    customer_id = current_customer["user_id"]
+    query = {
+        "customer_id": current_customer["user_id"]
+    }
 
-    resolved = database.tickets.count_documents({
-        "customer_id": customer_id,
-        "status": "Resolved"
-    })
+    if status:
+        query["status"] = status
 
-    awaiting_reply = database.tickets.count_documents({
-        "customer_id": customer_id,
-        "status": "Awaiting Reply"
-    })
+    if source:
+        query["source"] = source
 
-    active = database.tickets.count_documents({
-        "customer_id": customer_id,
-        "status": {
-            "$in": [
-                "Open",
-                "In Progress"
-            ]
-        }
-    })
+    if search:
+        safe_search = re.escape(search)
+
+        query["$or"] = [
+            {
+                "ticket_id": {
+                    "$regex": safe_search,
+                    "$options": "i"
+                }
+            },
+            {
+                "title": {
+                    "$regex": safe_search,
+                    "$options": "i"
+                }
+            }
+        ]
+
+    if date_from or date_to:
+        date_filter = {}
+
+        try:
+            if date_from:
+                date_filter["$gte"] = datetime.strptime(
+                    date_from, "%Y-%m-%d"
+                )
+
+            if date_to:
+                date_filter["$lt"] = datetime.strptime(
+                    date_to, "%Y-%m-%d"
+                ) + timedelta(days=1)
+
+        except ValueError:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid date format. Use YYYY-MM-DD"
+            )
+
+        query["created_at"] = date_filter
+
+    tickets = list(
+        database.tickets.find(
+            query,
+            {"_id": 0}
+        ).sort("created_at", -1)
+    )
+
+    for ticket in tickets:
+        ticket_id = ticket["ticket_id"]
+
+        # Count ALL messages in this ticket
+        ticket["message_count"] = database.messages.count_documents({
+            "ticket_id": ticket_id
+        })
+
+        # Count only unread messages from staff
+        ticket["unread_staff_count"] = database.messages.count_documents({
+            "ticket_id": ticket_id,
+            "sender_type": "staff",
+            "is_read": False
+        })
+
+        ticket["has_unread_staff_messages"] = (
+            ticket["unread_staff_count"] > 0
+        )
 
     return {
-        "resolved": resolved,
-        "awaiting_reply": awaiting_reply,
-        "active": active
+        "total": len(tickets),
+        "tickets": tickets
     }
+
 
 
 # --------------------------------------------------
