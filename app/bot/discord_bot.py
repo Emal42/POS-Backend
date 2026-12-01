@@ -2,6 +2,7 @@
 import logging
 
 import discord
+
 from app.database import database
 from app.services.ticket_service import (
     get_ticket,
@@ -63,7 +64,6 @@ class SupportBot(discord.Client):
             or await self.fetch_channel(channel_id)
         )
 
-    
     async def find_thread(self, ticket_id):
         ticket = get_ticket(ticket_id)
 
@@ -94,7 +94,6 @@ class SupportBot(discord.Client):
         raise LookupError(
             f"No Discord thread for ticket #{ticket_number}"
         )
-
 
     def ticket_of(self, channel):
         if (
@@ -195,7 +194,6 @@ class SupportBot(discord.Client):
         self.ensure_ready()
 
         thread = await self.find_thread(ticket_id)
-
         ticket = get_ticket(ticket_id)
 
         customer_name = (
@@ -235,6 +233,28 @@ class SupportBot(discord.Client):
 
         return {"delivered": True}
 
+    async def post_client_attachment(
+        self,
+        ticket_id,
+        file_path,
+        filename
+    ):
+        """Sends a customer's uploaded file to the Discord ticket."""
+
+        self.ensure_ready()
+
+        thread = await self.find_thread(ticket_id)
+
+        await thread.send(
+            content=f"📎 Customer uploaded an attachment: **{filename[:200]}**",
+            file=discord.File(
+                fp=file_path,
+                filename=filename
+            ),
+            allowed_mentions=discord.AllowedMentions.none()
+        )
+
+        return {"delivered": True}
     async def post_event(self, ticket_id, event):
         """Displays ticket events in Discord."""
 
@@ -250,6 +270,49 @@ class SupportBot(discord.Client):
             await thread.edit(archived=True)
 
         return {"ok": True}
+
+    async def post_reopen_reason(self, ticket_id, reason):
+        """Notifies staff when a customer reopens a ticket."""
+
+        self.ensure_ready()
+
+        thread = await self.find_thread(ticket_id)
+        ticket = get_ticket(ticket_id)
+
+        customer_id = (
+            ticket.get("customer_id", "Customer")
+            if ticket else "Customer"
+        )
+
+        ticket_number = (
+            ticket.get("ticket_number", "Unknown")
+            if ticket else "Unknown"
+        )
+
+        embed = discord.Embed(
+            colour=BLUE,
+            title="🔄 Ticket reopened by customer",
+            description=reason[:1000]
+        )
+
+        embed.add_field(
+            name="Customer ID",
+            value=str(customer_id)[:1024],
+            inline=False
+        )
+
+        embed.add_field(
+            name="Ticket",
+            value=f"#{ticket_number}",
+            inline=True
+        )
+
+        await thread.send(
+            embed=embed,
+            allowed_mentions=discord.AllowedMentions.none()
+        )
+
+        return {"delivered": True}
 
     async def post_alert(self, alert):
         """Sends backend error alerts to the Discord alerts channel."""
@@ -327,10 +390,12 @@ class SupportBot(discord.Client):
                     for attachment in message.attachments
                 ]
             )
+
             update_ticket_status(
                 ticket_id,
                 "Awaiting Reply"
-                )
+            )
+
             await message.add_reaction("✅")
 
         except Exception:
@@ -422,6 +487,7 @@ class MessageModal(discord.ui.Modal):
                     text,
                     staff_name=initials
                 )
+
                 update_ticket_status(
                     ticket_id,
                     "Awaiting Reply"
@@ -470,6 +536,8 @@ class MessageModal(discord.ui.Modal):
                 await interaction.channel.edit(archived=True)
 
         except Exception as error:
+            log.exception("Could not complete Discord ticket action")
+
             await interaction.followup.send(
                 f"Could not complete the action: {error}",
                 ephemeral=True

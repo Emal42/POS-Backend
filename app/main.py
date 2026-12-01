@@ -105,6 +105,9 @@ class Ticket(BaseModel):
 class Message(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
 
+class ReopenRequest(BaseModel):
+    reason: str = Field(min_length=1, max_length=1000)
+
 
 class Feedback(BaseModel):
     comment: str = Field(min_length=1, max_length=2000)
@@ -505,9 +508,10 @@ def get_ticket_messages(
 # Upload ticket attachment
 # --------------------------------------------------
 
+
 @app.post("/tickets/{ticket_id}/attachments")
 @limiter.limit("5/minute")
-def upload_attachment(
+async def upload_attachment(
     request: Request,
     ticket_id: str,
     file: UploadFile = File(...),
@@ -524,7 +528,8 @@ def upload_attachment(
             detail="Ticket not found"
         )
 
-    extension = Path(file.filename).suffix.lower()
+    original_filename = Path(file.filename or "attachment").name
+    extension = Path(original_filename).suffix.lower()
 
     if extension not in ALLOWED_EXTENSIONS:
         raise HTTPException(
@@ -532,7 +537,7 @@ def upload_attachment(
             detail="Only PNG, JPG and PDF files are allowed"
         )
 
-    content = file.file.read(MAX_FILE_SIZE + 1)
+    content = await file.read(MAX_FILE_SIZE + 1)
 
     if len(content) > MAX_FILE_SIZE:
         raise HTTPException(
@@ -570,17 +575,42 @@ def upload_attachment(
     database.attachments.insert_one({
         "attachment_id": attachment_id,
         "ticket_id": ticket_id,
-        "original_filename": file.filename,
+        "original_filename": original_filename,
         "stored_filename": filename,
         "file_type": extension,
         "file_size": len(content),
         "created_at": datetime.now(timezone.utc)
     })
 
+    # Send the uploaded file to the Discord ticket thread
+    discord_notification = "failed"
+
+    try:
+        bot = get_bot()
+
+        if bot is None or not bot.is_ready():
+            raise RuntimeError("Discord bot is not ready")
+
+        await bot.post_client_attachment(
+            ticket_id,
+            str(file_path.resolve()),
+            original_filename
+        )
+
+        discord_notification = "sent"
+
+    except Exception:
+        logger.exception(
+            "Attachment saved, but Discord delivery failed: %s",
+            attachment_id
+        )
+
     return {
         "message": "Attachment uploaded successfully",
-        "attachment_id": attachment_id
+        "attachment_id": attachment_id,
+        "discord_notification": discord_notification
     }
+
 
 
 # --------------------------------------------------
@@ -710,9 +740,11 @@ def close_ticket(
 # Reopen ticket
 # --------------------------------------------------
 
+
 @app.patch("/tickets/{ticket_id}/reopen")
-def reopen_ticket(
+async def reopen_ticket(
     ticket_id: str,
+    reopen_request: ReopenRequest,
     current_customer: dict = Depends(get_current_customer)
 ):
     ticket = database.tickets.find_one({
@@ -732,22 +764,41 @@ def reopen_ticket(
             detail="Only resolved tickets can be reopened"
         )
 
-    resolved_at = datetime.fromisoformat(
-        ticket["resolved_at"]
-    )
+    resolved_at_value = ticket.get("resolved_at")
+
+    if not resolved_at_value:
+        raise HTTPException(
+            status_code=400,
+            detail="Ticket resolution date is missing"
+        )
+
+    try:
+        resolved_at = datetime.fromisoformat(
+            resolved_at_value.replace("Z", "+00:00")
+        )
+    except (ValueError, TypeError):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid ticket resolution date"
+        )
 
     if resolved_at.tzinfo is None:
         resolved_at = resolved_at.replace(
             tzinfo=timezone.utc
         )
 
-    if (
-        datetime.now(timezone.utc) - resolved_at
-        > timedelta(days=7)
-    ):
+    if datetime.now(timezone.utc) - resolved_at > timedelta(days=7):
         raise HTTPException(
             status_code=400,
             detail="Tickets can only be reopened within 7 days"
+        )
+
+    reason = reopen_request.reason.strip()
+
+    if not reason:
+        raise HTTPException(
+            status_code=422,
+            detail="Please provide a reason for reopening the ticket"
         )
 
     database.tickets.update_one(
@@ -765,10 +816,32 @@ def reopen_ticket(
         }
     )
 
+    # Send the reopening reason to Discord
+    discord_notification = "failed"
+
+    try:
+        bot = get_bot()
+
+        if bot is None or not bot.is_ready():
+            raise RuntimeError("Discord bot is not ready")
+
+        await bot.post_reopen_reason(ticket_id, reason)
+
+        discord_notification = "sent"
+
+    except Exception:
+        logger.exception(
+            "Ticket reopened, but Discord notification failed: %s",
+            ticket_id
+        )
+
     return {
         "message": "Ticket reopened successfully",
-        "status": "Open"
+        "status": "Open",
+        "reason": reason,
+        "discord_notification": discord_notification
     }
+
 
 
 # --------------------------------------------------
