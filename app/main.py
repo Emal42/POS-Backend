@@ -30,7 +30,10 @@ from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 
 from app.database import check_database, database
-from app.services.ticket_service import create_ticket
+from app.services.ticket_service import (
+    create_ticket,
+    create_ticket_message
+)
 from app.bot.manager import start_bot, stop_bot, get_bot
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -814,6 +817,13 @@ async def reopen_ticket(
                 "resolved_at": ""
             }
         }
+    )
+    # Save the reopening reason as a customer message
+    create_ticket_message(
+            ticket_id=ticket_id,
+            sender_id=current_customer["user_id"],
+            sender_type="customer",
+            message=f"Ticket reopened. Reason: {reason}"
     )
 
     # Send the reopening reason to Discord
